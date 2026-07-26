@@ -221,3 +221,8 @@ __marimo__/
 data/bot.db
 skills-lock.json
 data/bot.db
+
+__pycache__/
+uv.lock
+pyproject.toml
+.python-version
