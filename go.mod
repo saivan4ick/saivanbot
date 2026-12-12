@@ -3,7 +3,7 @@ module saivanbot
 go 1.23
 
 require (
-	github.com/go-telegram/bot v1.14.0
+	github.com/go-telegram/bot v1.31.1
 	github.com/joho/godotenv v1.5.1
 	modernc.org/sqlite v1.34.5
 )
