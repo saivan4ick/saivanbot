@@ -10,9 +10,23 @@ import (
 
 	"github.com/go-telegram/bot"
 	"github.com/go-telegram/bot/models"
+
+	"saivanbot/internal/storage"
 )
 
 func (a *App) handleCallback(ctx context.Context, cb *models.CallbackQuery) {
+	parts := strings.SplitN(cb.Data, ":", 2)
+	if len(parts) == 2 && parts[0] == "privacy" {
+		mode := parts[1]
+		if mode != "name_username" && mode != "anonymous" {
+			_, _ = a.tg.AnswerCallbackQuery(ctx, &bot.AnswerCallbackQueryParams{CallbackQueryID: cb.ID, Text: "Неизвестный вариант."})
+			return
+		}
+		a.sendPendingSuggestion(ctx, cb.From.ID, mode)
+		_, _ = a.tg.AnswerCallbackQuery(ctx, &bot.AnswerCallbackQueryParams{CallbackQueryID: cb.ID, Text: "Выбор сохранён."})
+		return
+	}
+
 	if cb.From.ID != a.cfg.AdminID {
 		_, _ = a.tg.AnswerCallbackQuery(ctx, &bot.AnswerCallbackQueryParams{
 			CallbackQueryID: cb.ID,
@@ -22,7 +36,6 @@ func (a *App) handleCallback(ctx context.Context, cb *models.CallbackQuery) {
 		return
 	}
 
-	parts := strings.SplitN(cb.Data, ":", 2)
 	if len(parts) != 2 {
 		_, _ = a.tg.AnswerCallbackQuery(ctx, &bot.AnswerCallbackQueryParams{CallbackQueryID: cb.ID})
 		return
@@ -65,9 +78,8 @@ func (a *App) onReplyCallback(ctx context.Context, cb *models.CallbackQuery, sug
 	_, _ = a.tg.SendMessage(ctx, &bot.SendMessageParams{
 		ChatID: a.cfg.AdminID,
 		Text: fmt.Sprintf(
-			"Отправьте ответ для %s (ID: <code>%d</code>).\nДля отмены нажмите /cancel.",
-			html.EscapeString(sug.FullName),
-			sug.UserID,
+			"Отправьте ответ для %s.\nДля отмены нажмите /cancel.",
+			authorLabel(sug),
 		),
 		ParseMode: models.ParseModeHTML,
 	})
@@ -133,9 +145,8 @@ func (a *App) onBlockCallback(ctx context.Context, cb *models.CallbackQuery, sug
 	_, _ = a.tg.SendMessage(ctx, &bot.SendMessageParams{
 		ChatID: a.cfg.AdminID,
 		Text: fmt.Sprintf(
-			"Пользователь %s (ID: <code>%d</code>) заблокирован. Разблокировать можно через /blocked.",
-			html.EscapeString(sug.FullName),
-			sug.UserID,
+			"Пользователь %s заблокирован. Разблокировать можно через /blocked.",
+			authorLabel(sug),
 		),
 		ParseMode: models.ParseModeHTML,
 	})
@@ -244,15 +255,29 @@ func buildFullName(u *models.User) string {
 	return name
 }
 
-func formatAdminPanelText(sugID, userID int64, fullName, username string) string {
-	author := html.EscapeString(fullName)
-	if username != "" {
-		author += fmt.Sprintf(" (@%s)", html.EscapeString(username))
+func authorLabel(sug *storage.Suggestion) string {
+	switch sug.AuthorMode {
+	case "name_username":
+		label := html.EscapeString(sug.FullName)
+		if sug.Username != "" {
+			label += fmt.Sprintf(" (@%s)", html.EscapeString(sug.Username))
+		}
+		return label
+	case "id":
+		return fmt.Sprintf("ID <code>%d</code>", sug.UserID)
+	case "username":
+		if sug.Username != "" {
+			return "@" + html.EscapeString(sug.Username)
+		}
+		return "пользователя без username"
+	case "anonymous":
+		return "анонимного пользователя"
+	default:
+		return html.EscapeString(sug.FullName)
 	}
-	return fmt.Sprintf(
-		"<b>Предложка #%d</b>\nОт: %s\nID: <code>%d</code>",
-		sugID,
-		author,
-		userID,
-	)
+}
+
+func formatAdminPanelText(sugID, userID int64, fullName, username, mode string) string {
+	sug := &storage.Suggestion{UserID: userID, FullName: fullName, Username: username, AuthorMode: mode}
+	return fmt.Sprintf("<b>Предложка #%d</b>\nОт: %s", sugID, authorLabel(sug))
 }

@@ -20,6 +20,9 @@ type mediaGroupBuffer struct {
 	messages []*models.Message
 	timer    *time.Timer
 }
+type pendingSuggestion struct {
+	messages []*models.Message
+}
 type App struct {
 	cfg   *config.Config
 	store *storage.Store
@@ -28,6 +31,7 @@ type App struct {
 	mu            sync.Mutex
 	replyTargetID int64 // non-zero when admin is replying to a user
 	mediaGroups   map[string]*mediaGroupBuffer
+	pending       map[int64]*pendingSuggestion
 }
 
 func New(cfg *config.Config, store *storage.Store) (*App, error) {
@@ -35,6 +39,7 @@ func New(cfg *config.Config, store *storage.Store) (*App, error) {
 		cfg:         cfg,
 		store:       store,
 		mediaGroups: make(map[string]*mediaGroupBuffer),
+		pending:     make(map[int64]*pendingSuggestion),
 	}
 
 	opts := []bot.Option{
@@ -154,6 +159,13 @@ func (a *App) handleUserMessage(ctx context.Context, msg *models.Message) {
 		})
 		return
 	}
+	if a.hasPendingSuggestion(msg.From.ID) {
+		_, _ = a.tg.SendMessage(ctx, &bot.SendMessageParams{
+			ChatID: msg.Chat.ID,
+			Text:   "Сначала выберите, как подписать уже подготовленную предложку.",
+		})
+		return
+	}
 
 	if msg.MediaGroupID != "" {
 		a.enqueueMediaGroup(msg)
@@ -222,57 +234,98 @@ func (a *App) flushMediaGroup(groupID string) {
 		a.forwardSingleSuggestion(ctx, first)
 		return
 	}
-
-	sentMsgs, err := a.tg.SendMediaGroup(ctx, &bot.SendMediaGroupParams{
-		ChatID: a.cfg.AdminID,
-		Media:  media,
-	})
-	if err != nil {
-		log.Printf("send media group error: %v", err)
-		_, _ = a.tg.SendMessage(ctx, &bot.SendMessageParams{
-			ChatID: first.Chat.ID,
-			Text:   "Не удалось отправить предложение. Попробуйте позже.",
-		})
-		return
-	}
-
-	msgIDs := make([]int, 0, len(sentMsgs))
-	for _, sm := range sentMsgs {
-		msgIDs = append(msgIDs, sm.ID)
-	}
-
-	a.finalizeSuggestion(ctx, first, msgIDs)
+	a.queueSuggestion(ctx, first.Chat.ID, buf.messages)
 }
 
 func (a *App) forwardSingleSuggestion(ctx context.Context, msg *models.Message) {
-	copied, err := a.tg.CopyMessage(ctx, &bot.CopyMessageParams{
-		ChatID:     a.cfg.AdminID,
-		FromChatID: msg.Chat.ID,
-		MessageID:  msg.ID,
+	a.queueSuggestion(ctx, msg.Chat.ID, []*models.Message{msg})
+}
+
+func (a *App) queueSuggestion(ctx context.Context, chatID int64, messages []*models.Message) {
+	a.mu.Lock()
+	a.pending[chatID] = &pendingSuggestion{messages: messages}
+	a.mu.Unlock()
+	a.sendPrivacyChoice(ctx, chatID)
+}
+
+func (a *App) hasPendingSuggestion(userID int64) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	_, exists := a.pending[userID]
+	return exists
+}
+
+func (a *App) sendPrivacyChoice(ctx context.Context, chatID int64) {
+	_, _ = a.tg.SendMessage(ctx, &bot.SendMessageParams{
+		ChatID: chatID,
+		Text:   "Как подписать вашу предложку?",
+		ReplyMarkup: &models.InlineKeyboardMarkup{InlineKeyboard: [][]models.InlineKeyboardButton{
+			{{Text: "Моё имя и username", CallbackData: "privacy:name_username"}},
+			{{Text: "Анонимно", CallbackData: "privacy:anonymous"}},
+		}},
 	})
-	if err != nil {
-		log.Printf("copy suggestion error: %v", err)
-		_, _ = a.tg.SendMessage(ctx, &bot.SendMessageParams{
-			ChatID: msg.Chat.ID,
-			Text:   "Не удалось отправить предложение. Попробуйте позже.",
-		})
+}
+
+func (a *App) sendPendingSuggestion(ctx context.Context, userID int64, mode string) {
+	a.mu.Lock()
+	pending, exists := a.pending[userID]
+	if exists {
+		delete(a.pending, userID)
+	}
+	a.mu.Unlock()
+	if !exists || len(pending.messages) == 0 {
 		return
 	}
 
-	a.finalizeSuggestion(ctx, msg, []int{copied.ID})
+	first := pending.messages[0]
+	var adminMsgIDs []int
+	if len(pending.messages) == 1 {
+		copied, err := a.tg.CopyMessage(ctx, &bot.CopyMessageParams{ChatID: a.cfg.AdminID, FromChatID: first.Chat.ID, MessageID: first.ID})
+		if err != nil {
+			log.Printf("copy suggestion error: %v", err)
+			a.notifySuggestionError(ctx, first.Chat.ID)
+			return
+		}
+		adminMsgIDs = []int{copied.ID}
+	} else {
+		var media []models.InputMedia
+		for _, m := range pending.messages {
+			switch {
+			case len(m.Photo) > 0:
+				photo := m.Photo[len(m.Photo)-1]
+				media = append(media, &models.InputMediaPhoto{Media: photo.FileID, Caption: m.Caption, CaptionEntities: m.CaptionEntities})
+			case m.Video != nil:
+				media = append(media, &models.InputMediaVideo{Media: m.Video.FileID, Caption: m.Caption, CaptionEntities: m.CaptionEntities})
+			}
+		}
+		sent, err := a.tg.SendMediaGroup(ctx, &bot.SendMediaGroupParams{ChatID: a.cfg.AdminID, Media: media})
+		if err != nil {
+			log.Printf("send media group error: %v", err)
+			a.notifySuggestionError(ctx, first.Chat.ID)
+			return
+		}
+		for _, m := range sent {
+			adminMsgIDs = append(adminMsgIDs, m.ID)
+		}
+	}
+	a.finalizeSuggestion(ctx, first, adminMsgIDs, mode)
 }
 
-func (a *App) finalizeSuggestion(ctx context.Context, userMsg *models.Message, adminMsgIDs []int) {
+func (a *App) notifySuggestionError(ctx context.Context, chatID int64) {
+	_, _ = a.tg.SendMessage(ctx, &bot.SendMessageParams{ChatID: chatID, Text: "Не удалось отправить предложение. Попробуйте позже."})
+}
+
+func (a *App) finalizeSuggestion(ctx context.Context, userMsg *models.Message, adminMsgIDs []int, mode string) {
 	fullName := buildFullName(userMsg.From)
 	username := userMsg.From.Username
 
-	sugID, err := a.store.SaveSuggestion(userMsg.From.ID, fullName, username, adminMsgIDs, 0)
+	sugID, err := a.store.SaveSuggestion(userMsg.From.ID, fullName, username, mode, adminMsgIDs, 0)
 	if err != nil {
 		log.Printf("save suggestion error: %v", err)
 		return
 	}
 
-	panelText := formatAdminPanelText(sugID, userMsg.From.ID, fullName, username)
+	panelText := formatAdminPanelText(sugID, userMsg.From.ID, fullName, username, mode)
 	panelMsg, err := a.tg.SendMessage(ctx, &bot.SendMessageParams{
 		ChatID:      a.cfg.AdminID,
 		Text:        panelText,
